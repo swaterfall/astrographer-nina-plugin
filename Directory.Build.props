@@ -1,0 +1,14 @@
+<Project>
+  <!-- Shared by every project here. The plugin itself targets NINA 3.2, the current stable release, on .NET 8. -->
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Deterministic>true</Deterministic>
+    <NinaPackageVersion>3.2.0.9001</NinaPackageVersion>
+    <Version>1.0.0.0</Version>
+    <Authors>Waterfall Labs</Authors>
+    <Company>Waterfall Labs LTD</Company>
+    <Copyright>Copyright © 2026 Waterfall Labs LTD</Copyright>
+  </PropertyGroup>
+</Project>

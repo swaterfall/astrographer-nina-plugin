@@ -1,0 +1,74 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The plugin NINA loads: NINA's events into the session tracker (Astrographer.Nina.Core), frame previews,
+       and the Link page under Options › Plugins. NINA 3.2 runs on .NET 8, on Windows. -->
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Nullable>disable</Nullable>
+    <RootNamespace>Astrographer.Nina</RootNamespace>
+    <AssemblyName>Astrographer.Nina</AssemblyName>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+
+    <!-- What NINA shows in its plugin list (PluginBase reads these) -->
+    <PluginId>4D6F8B2E-3C1A-4E7F-9B52-A0C8D3E61F94</PluginId>
+    <Title>Astrographer Mobile Notifications</Title>
+    <AssemblyTitle>$(Title)</AssemblyTitle>
+    <Product>$(Title)</Product>
+    <Description>Your imaging session live on your phone's lock screen, on iPhone and Android, and on Apple Watch, with the Astrographer app.</Description>
+    <PluginLongDescription>Link NINA to your Astrographer account and follow the night from bed, with the Astrographer app for iPhone and Android.
+
+**Live on your lock screen**
+
+* iPhone: a Live Activity on the lock screen, in the Dynamic Island and on Apple Watch
+* Android: a Live Update in the status bar and on the lock screen
+* The target, frames done and to go, and the estimated end of the night
+* The filter, HFR and guiding RMS of the latest frame
+* A preview of each new frame, if you choose
+
+**Push notifications when**
+
+* Guiding is lost
+* Focus goes soft
+* An autofocus run fails
+* Conditions turn unsafe
+* The sequence stops with an error
+* NINA goes quiet: the computer, NINA or its internet may be down
+* The night is done
+
+Free. Link this install from its page under Options › Plugins › Astrographer Mobile Notifications.</PluginLongDescription>
+    <MinimumNinaVersion>3.2.0.9001</MinimumNinaVersion>
+    <PluginHomepage>https://astrographer.app/apps/</PluginHomepage>
+    <RepositoryUrl>https://github.com/swaterfall/astrographer-nina-plugin</RepositoryUrl>
+    <PluginTags>Notifications,Live Activity,iPhone,Android,Apple Watch,Remote</PluginTags>
+    <PluginLicense>MIT</PluginLicense>
+    <!-- NINA's plugin manager shows these images from their URLs; they are not in the zip. -->
+    <PluginFeaturedImageUrl>https://astrographer.app/static/images/app-icon.png</PluginFeaturedImageUrl>
+    <PluginLicenseUrl>https://github.com/swaterfall/astrographer-nina-plugin/blob/main/LICENSE</PluginLicenseUrl>
+    <PluginChangelogUrl>https://github.com/swaterfall/astrographer-nina-plugin/blob/main/CHANGELOG.md</PluginChangelogUrl>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.InteropServices.GuidAttribute"><_Parameter1>$(PluginId)</_Parameter1></AssemblyAttribute>
+    <AssemblyAttribute Include="System.Runtime.InteropServices.ComVisibleAttribute"><_Parameter1>false</_Parameter1><_Parameter1_IsLiteral>true</_Parameter1_IsLiteral></AssemblyAttribute>
+    <AssemblyMetadata Include="MinimumApplicationVersion" Value="$(MinimumNinaVersion)" />
+    <AssemblyMetadata Include="License" Value="$(PluginLicense)" />
+    <AssemblyMetadata Include="LicenseURL" Value="$(PluginLicenseUrl)" />
+    <AssemblyMetadata Include="Repository" Value="$(RepositoryUrl)" />
+    <AssemblyMetadata Include="Homepage" Value="$(PluginHomepage)" />
+    <AssemblyMetadata Include="FeaturedImageURL" Value="$(PluginFeaturedImageUrl)" />
+    <AssemblyMetadata Include="ScreenshotURL" Value="" />
+    <AssemblyMetadata Include="AltScreenshotURL" Value="" />
+    <AssemblyMetadata Include="ChangelogURL" Value="$(PluginChangelogUrl)" />
+    <AssemblyMetadata Include="Tags" Value="$(PluginTags)" />
+    <AssemblyMetadata Include="LongDescription" Value="$(PluginLongDescription)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NINA.Plugin" Version="$(NinaPackageVersion)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Astrographer.Nina.Core/Astrographer.Nina.Core.csproj" />
+  </ItemGroup>
+</Project>

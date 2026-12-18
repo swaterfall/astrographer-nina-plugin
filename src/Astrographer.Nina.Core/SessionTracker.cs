@@ -1,0 +1,299 @@
+namespace Astrographer.Nina.Core;
+
+/// <summary>
+/// What NINA reports through the night, turned into the events Astrographer's server takes. A
+/// session is one run of the advanced sequence, from its start to its end. A light frame saved outside a
+/// sequence (by hand, or by anything that doesn't run the sequencer) starts a session of its own, with no plan,
+/// which ends once no light frame has come for <see cref="LooseSessionGap"/>; a sequence started meanwhile
+/// takes it over, so the shots before it count towards the night. Nothing else is sent outside a session.
+///
+/// Guiding that stops is only "lost" once it has stayed stopped for <see cref="GuidingGrace"/>, and not
+/// while NINA itself has paused it for an autofocus run or a meridian flip, so the night's ordinary pauses
+/// don't wake anyone. <see cref="Tick"/> is to be called every few seconds for that.
+/// </summary>
+public sealed class SessionTracker {
+    public static readonly TimeSpan GuidingGrace = TimeSpan.FromSeconds(90);
+    /// <summary>
+    /// With nothing else to say for this long (a long exposure, a wait for darkness or a flip), a heartbeat
+    /// says NINA is still running and connected, so the server can tell a quiet spell from a computer gone
+    /// silent (its "NINA has gone quiet" alert).
+    /// </summary>
+    public static readonly TimeSpan Heartbeat = TimeSpan.FromMinutes(5);
+    /// <summary>How long a session started by a frame, not a sequence, waits for another frame before it ends.</summary>
+    public static readonly TimeSpan LooseSessionGap = TimeSpan.FromMinutes(30);
+
+    readonly Action<NinaEvent> emit;
+    readonly Func<DateTimeOffset> now;
+    readonly object gate = new();
+
+    string? session;
+    int seq;
+    string? target;
+    int targetFrames;
+    int frames;
+    double integration;
+    bool guided;
+    DateTimeOffset? guidingStoppedAt;
+    bool guidingReported;
+    bool focusing;
+    bool flipping;
+    bool? safe;
+    DateTimeOffset lastSent;
+    /// <summary>The session was started by a frame, not by a sequence.</summary>
+    bool loose;
+    DateTimeOffset lastFrameAt;
+
+    public SessionTracker(Action<NinaEvent> emit, Func<DateTimeOffset>? now = null) {
+        this.emit = emit;
+        this.now = now ?? (() => DateTimeOffset.UtcNow);
+    }
+
+    public bool InSession {
+        get { lock (gate) return session != null; }
+    }
+
+    public string? Session {
+        get { lock (gate) return session; }
+    }
+
+    public void SequenceStarting(string? profile, IEnumerable<string> targets, DateTimeOffset? estimatedEnd) {
+        lock (gate) {
+            if (session != null && loose) {
+                // the shots taken by hand were the start of this night: the sequence carries the session on
+                loose = false;
+            } else {
+                if (session != null) {
+                    End("stopped", null);
+                }
+                Begin();
+            }
+            Emit("session_started", new EventData().Add("profile", profile).Add("targets", targets).Add("estimated_end", estimatedEnd));
+        }
+    }
+
+    void Begin() {
+        session = Guid.NewGuid().ToString();
+        seq = 0;
+        target = null;
+        targetFrames = frames = 0;
+        integration = 0;
+        loose = false;
+        guided = guidingReported = focusing = flipping = false;
+        guidingStoppedAt = null;
+        safe = null;
+    }
+
+    /// <summary>
+    /// A frame saved. Returns its frame_saved event (for its preview), or null for anything but a light frame.
+    /// A light frame outside a session starts one.
+    /// </summary>
+    public NinaEvent? FrameSaved(Frame frame) {
+        lock (gate) {
+            if (!frame.IsLight) {
+                return null;
+            }
+            if (session == null) {
+                Begin();
+                loose = true;
+                Emit("session_started", new EventData().Add("profile", frame.Profile));
+            }
+            lastFrameAt = now();
+            FocusRunUnfinished();
+            var name = string.IsNullOrWhiteSpace(frame.Target) ? null : frame.Target.Trim();
+            if (name != null && name != target) {
+                target = name;
+                targetFrames = 0;
+                Emit("target_started", new EventData()
+                    .Add("target", name)
+                    .Add("ra", frame.RaDegrees, 5)
+                    .Add("dec", frame.DecDegrees, 5)
+                    .Add("frames_planned", frame.FramesPlanned)
+                    .Add("estimated_end", frame.EstimatedEnd));
+            }
+            targetFrames++;
+            frames++;
+            if (double.IsFinite(frame.ExposureSeconds) && frame.ExposureSeconds > 0) {
+                integration += frame.ExposureSeconds;
+            }
+            return Emit("frame_saved", new EventData()
+                .Add("target", target)
+                .Add("filter", frame.Filter)
+                .Add("exposure", frame.ExposureSeconds)
+                .Add("index", targetFrames)
+                .Add("total", frame.FramesPlanned)
+                .Add("hfr", frame.Hfr is > 0 ? frame.Hfr : null)
+                .Add("stars", frame.Stars is > 0 ? frame.Stars : null)
+                .Add("rms", frame.RmsArcsec is > 0 ? frame.RmsArcsec : null)
+                .Add("temperature", frame.Temperature, 1));
+        }
+    }
+
+    public void AutofocusStarting() {
+        lock (gate) {
+            FocusRunUnfinished();
+            focusing = true;
+        }
+    }
+
+    /// <summary>
+    /// NINA tells plugins only of autofocus runs that succeed. So a run that started and never said so has failed,
+    /// once the night moves on without it: a frame saved, another run started, or the sequence over.
+    /// </summary>
+    void FocusRunUnfinished() {
+        if (!focusing) {
+            return;
+        }
+        focusing = false;
+        if (session != null) {
+            Emit("autofocus", new EventData().Add("success", false));
+        }
+    }
+
+    public void AutofocusFinished(bool success, double? position, string? filter) {
+        lock (gate) {
+            focusing = false;
+            if (session != null) {
+                Emit("autofocus", new EventData().Add("success", success).Add("position", position, 0).Add("filter", filter));
+            }
+        }
+    }
+
+    public void MeridianFlipStarting() {
+        lock (gate) flipping = true;
+    }
+
+    public void MeridianFlipFinished(bool success) {
+        lock (gate) {
+            flipping = false;
+            if (session != null) {
+                Emit("meridian_flip", new EventData().Add("success", success));
+            }
+        }
+    }
+
+    public void GuidingStarted() {
+        lock (gate) {
+            guided = true;
+            guidingStoppedAt = null;
+            if (guidingReported) {
+                guidingReported = false;
+                if (session != null) {
+                    Emit("guiding_resumed", new EventData());
+                }
+            }
+        }
+    }
+
+    public void GuidingStopped() {
+        lock (gate) {
+            if (guided && guidingStoppedAt == null) {
+                guidingStoppedAt = now();
+            }
+        }
+    }
+
+    public void SafetyChanged(bool isSafe) {
+        lock (gate) {
+            if (safe == isSafe) {
+                return;
+            }
+            var was = safe;
+            safe = isSafe;
+            if (session == null) {
+                return;
+            }
+            if (!isSafe) {
+                Emit("safety_unsafe", new EventData().Add("source", "safety monitor"));
+            } else if (was == false) {
+                Emit("safety_safe", new EventData());
+            }
+        }
+    }
+
+    /// <summary>
+    /// Every few seconds: guiding that has stayed stopped long enough is reported lost, and a heartbeat goes
+    /// when nothing else has for a while.
+    /// </summary>
+    public void Tick() {
+        lock (gate) {
+            if (session == null) {
+                return;
+            }
+            if (loose && now() - lastFrameAt >= LooseSessionGap) {
+                End("finished", null);
+                return;
+            }
+            CheckGuiding();
+            if (now() - lastSent >= Heartbeat) {
+                Emit("heartbeat", new EventData());
+            }
+        }
+    }
+
+    void CheckGuiding() {
+        if (guidingReported || guidingStoppedAt is not DateTimeOffset stopped) {
+            return;
+        }
+        if (focusing || flipping) {
+            // NINA pauses guiding for these itself; the grace starts again after
+            guidingStoppedAt = now();
+            return;
+        }
+        var stoppedFor = now() - stopped;
+        if (stoppedFor >= GuidingGrace) {
+            guidingReported = true;
+            Emit("guiding_lost", new EventData().Add("seconds", (int)stoppedFor.TotalSeconds));
+        }
+    }
+
+    /// <summary>The sequence ended: finished, stopped (cancelled), or error, with what went wrong.</summary>
+    public void SequenceFinished(string reason, string? error) {
+        lock (gate) {
+            if (session != null) {
+                End(reason, error);
+            }
+        }
+    }
+
+    void End(string reason, string? error) {
+        FocusRunUnfinished();
+        if (reason == "error") {
+            Emit("sequence_error", new EventData().Add("message", error ?? "The sequence stopped with an error."));
+        }
+        Emit("session_ended", new EventData()
+            .Add("reason", reason)
+            .Add("frames", frames)
+            .Add("integration_seconds", integration, 0));
+        session = null;
+        loose = false;
+    }
+
+    NinaEvent Emit(string type, EventData data) {
+        lastSent = now();
+        var e = new NinaEvent(session!, seq++, type, lastSent, data.ToJson());
+        emit(e);
+        return e;
+    }
+}
+
+/// <summary>A saved frame, as NINA describes it.</summary>
+public sealed record Frame {
+    public string? ImageType { get; init; }
+    public string? Target { get; init; }
+    /// <summary>NINA's active profile, for a session this frame starts.</summary>
+    public string? Profile { get; init; }
+    public double? RaDegrees { get; init; }
+    public double? DecDegrees { get; init; }
+    public string? Filter { get; init; }
+    public double ExposureSeconds { get; init; } = double.NaN;
+    public double? Hfr { get; init; }
+    public int? Stars { get; init; }
+    public double? RmsArcsec { get; init; }
+    public double? Temperature { get; init; }
+    /// <summary>The frames the sequence plans for this target, when it can be worked out.</summary>
+    public int? FramesPlanned { get; init; }
+    public DateTimeOffset? EstimatedEnd { get; init; }
+
+    /// <summary>Only light frames make a session's progress; NINA also saves flats, darks and snapshots.</summary>
+    public bool IsLight => string.IsNullOrEmpty(ImageType) || ImageType.Equals("LIGHT", StringComparison.OrdinalIgnoreCase);
+}

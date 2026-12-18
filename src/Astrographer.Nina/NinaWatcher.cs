@@ -1,0 +1,336 @@
+using System.ComponentModel.Composition;
+using System.IO;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Astrographer.Nina.Core;
+using NINA.Core.Enum;
+using NINA.Core.Utility;
+using NINA.Equipment.Equipment.MyFocuser;
+using NINA.Equipment.Interfaces.Mediator;
+using NINA.Equipment.Interfaces.ViewModel;
+using NINA.Profile.Interfaces;
+using NINA.Sequencer.Conditions;
+using NINA.Sequencer.Container;
+using NINA.Sequencer.Interfaces.Mediator;
+using NINA.Sequencer.SequenceItem;
+using NINA.Sequencer.SequenceItem.Imaging;
+using NINA.WPF.Base.Interfaces.Mediator;
+
+namespace Astrographer.Nina;
+
+/// <summary>
+/// Follows NINA through the night and tells the session tracker: the advanced sequence starting and
+/// finishing, each light frame saved (with its HFR, stars, guiding RMS and a small JPEG of it), autofocus
+/// runs, meridian flips, guiding stopping and starting, and the safety monitor. Only while linked.
+/// </summary>
+[Export(typeof(NinaWatcher))]
+[PartCreationPolicy(CreationPolicy.Shared)]
+public sealed class NinaWatcher : IFocuserConsumer {
+    const int PreviewWidth = 720;
+
+    readonly Connection connection;
+    readonly ISequenceMediator sequence;
+    readonly IImageSaveMediator images;
+    readonly IGuiderMediator guider;
+    readonly ITelescopeMediator telescope;
+    readonly ISafetyMonitorMediator safety;
+    readonly IFocuserMediator focuser;
+    readonly IProfileService profiles;
+    DispatcherTimer ticks;
+    bool started;
+    bool sequenceHooked;
+
+    [ImportingConstructor]
+    public NinaWatcher(
+        Connection connection,
+        ISequenceMediator sequence,
+        IImageSaveMediator images,
+        IGuiderMediator guider,
+        ITelescopeMediator telescope,
+        ISafetyMonitorMediator safety,
+        IFocuserMediator focuser,
+        IProfileService profiles) {
+        this.connection = connection;
+        this.sequence = sequence;
+        this.images = images;
+        this.guider = guider;
+        this.telescope = telescope;
+        this.safety = safety;
+        this.focuser = focuser;
+        this.profiles = profiles;
+    }
+
+    SessionTracker Tracker => connection.Tracker;
+
+    public void Start() {
+        if (started) {
+            return;
+        }
+        started = true;
+        // On NINA's UI thread: plugins may be started on another one, with no dispatcher running.
+        ticks = new DispatcherTimer(TimeSpan.FromSeconds(10), DispatcherPriority.Background, (_, _) => {
+            HookSequence();
+            Safely("tick", Tracker.Tick);
+        }, System.Windows.Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher);
+        Safely("hooking image saves", () => images.ImageSaved += OnImageSaved);
+        Safely("hooking the guider", () => {
+            guider.GuidingStarted += OnGuidingStarted;
+            guider.GuidingStopped += OnGuidingStopped;
+        });
+        Safely("hooking the mount", () => {
+            telescope.BeforeMeridianFlip += OnBeforeFlip;
+            telescope.AfterMeridianFlip += OnAfterFlip;
+        });
+        Safely("hooking the safety monitor", () => safety.IsSafeChanged += OnSafeChanged);
+        Safely("hooking the focuser", () => focuser.RegisterConsumer(this));
+        HookSequence();
+    }
+
+    /// <summary>
+    /// NINA loads plugins before its sequencer is ready, and until then adding a handler to the sequence
+    /// mediator throws. So this is tried at start and on every tick until it works.
+    /// </summary>
+    void HookSequence() {
+        if (sequenceHooked) {
+            return;
+        }
+        try {
+            sequence.SequenceStarting += OnSequenceStarting;
+        } catch (Exception) {
+            return;
+        }
+        try {
+            sequence.SequenceFinished += OnSequenceFinished;
+        } catch (Exception e) {
+            Safely("unhooking sequence start", () => sequence.SequenceStarting -= OnSequenceStarting);
+            Logger.Error("Astrographer: hooking sequence finish", e);
+            return;
+        }
+        sequenceHooked = true;
+        Logger.Info("Astrographer: following the advanced sequence");
+    }
+
+    Task OnSequenceStarting(object sender, EventArgs args) {
+        Safely("sequence starting", () => {
+            var targets = Targets();
+            Tracker.SequenceStarting(profiles.ActiveProfile?.Name, targets.Select(t => t.Target?.TargetName ?? ""), EstimatedEnd(targets, null, 0));
+        });
+        return Task.CompletedTask;
+    }
+
+    Task OnSequenceFinished(object sender, EventArgs args) {
+        Safely("sequence finished", () => {
+            var (reason, error) = Outcome(Targets());
+            Tracker.SequenceFinished(reason, error);
+        });
+        return Task.CompletedTask;
+    }
+
+    void OnImageSaved(object sender, ImageSavedEventArgs args) {
+        Safely("image saved", () => {
+            if (!connection.IsLinked) {
+                return;
+            }
+            var meta = args.MetaData;
+            var name = meta?.Target?.Name;
+            var container = Targets().FirstOrDefault(t => t.Target?.TargetName == name);
+            var planned = container == null ? null : PlannedFrames(container);
+            var done = container == null ? 0 : CompletedFrames(container);
+            var rms = meta?.Image?.RecordedRMS;
+            var coordinates = meta?.Target?.Coordinates;
+            var frame = new Frame {
+                ImageType = meta?.Image?.ImageType,
+                Target = name,
+                Profile = profiles.ActiveProfile?.Name,
+                RaDegrees = coordinates?.RADegrees,
+                DecDegrees = coordinates?.Dec,
+                Filter = args.Filter,
+                ExposureSeconds = args.Duration,
+                Hfr = args.StarDetectionAnalysis?.HFR,
+                Stars = args.StarDetectionAnalysis?.DetectedStars,
+                RmsArcsec = rms != null && rms.Total > 0 ? rms.Total * rms.Scale : null,
+                Temperature = meta?.Camera?.Temperature,
+                FramesPlanned = planned,
+                EstimatedEnd = EstimatedEnd(Targets(), container, done),
+            };
+            var saved = Tracker.FrameSaved(frame);
+            if (saved != null && connection.SendPreviews && args.Image != null) {
+                var jpeg = Jpeg(args.Image);
+                if (jpeg != null) {
+                    connection.Sender.Preview(new FramePreview(saved.Session, saved.At, frame.Target, frame.Filter, jpeg), saved.Seq);
+                }
+            }
+        });
+    }
+
+    Task OnGuidingStarted(object sender, EventArgs args) {
+        Safely("guiding started", Tracker.GuidingStarted);
+        return Task.CompletedTask;
+    }
+
+    Task OnGuidingStopped(object sender, EventArgs args) {
+        Safely("guiding stopped", Tracker.GuidingStopped);
+        return Task.CompletedTask;
+    }
+
+    Task OnBeforeFlip(object sender, BeforeMeridianFlipEventArgs args) {
+        Safely("meridian flip", Tracker.MeridianFlipStarting);
+        return Task.CompletedTask;
+    }
+
+    Task OnAfterFlip(object sender, AfterMeridianFlipEventArgs args) {
+        Safely("meridian flip", () => Tracker.MeridianFlipFinished(args.Success));
+        return Task.CompletedTask;
+    }
+
+    void OnSafeChanged(object sender, IsSafeEventArgs args) => Safely("safety", () => Tracker.SafetyChanged(args.IsSafe));
+
+    // IFocuserConsumer: autofocus runs
+    public void AutoFocusRunStarting() => Safely("autofocus", Tracker.AutofocusStarting);
+
+    public void UpdateEndAutoFocusRun(AutoFocusInfo info) =>
+        Safely("autofocus", () => Tracker.AutofocusFinished(true, info?.Position, info?.Filter));
+
+    public void UpdateUserFocused(FocuserInfo info) { }
+
+    public void UpdateDeviceInfo(FocuserInfo deviceInfo) { }
+
+    /// <summary>The advanced sequence's targets, in order.</summary>
+    IList<IDeepSkyObjectContainer> Targets() {
+        try {
+            return sequence.GetAllTargetsInAdvancedSequence() ?? [];
+        } catch (Exception) {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// How the sequence ended, from its targets: one failed is an error, all done is finished, anything left
+    /// to do means it was stopped.
+    /// </summary>
+    static (string Reason, string Error) Outcome(IList<IDeepSkyObjectContainer> targets) {
+        var failed = targets.FirstOrDefault(t => t.Status == SequenceEntityStatus.FAILED);
+        if (failed != null) {
+            return ("error", $"{failed.Target?.TargetName ?? "A target"} failed in the sequence.");
+        }
+        var left = targets.Any(t => t.Status is SequenceEntityStatus.CREATED or SequenceEntityStatus.RUNNING);
+        return (left ? "stopped" : "finished", null);
+    }
+
+    /// <summary>The light frames a target's exposure steps plan: their loop counts added up.</summary>
+    static int? PlannedFrames(ISequenceContainer container) {
+        var total = 0;
+        foreach (var item in Walk(container)) {
+            if (item is SmartExposure or TakeManyExposures) {
+                var loop = ((IConditionable)item).Conditions.OfType<LoopCondition>().FirstOrDefault();
+                if (loop != null) {
+                    total += loop.Iterations;
+                }
+            }
+        }
+        return total > 0 ? total : null;
+    }
+
+    static int CompletedFrames(ISequenceContainer container) {
+        var done = 0;
+        foreach (var item in Walk(container)) {
+            if (item is SmartExposure or TakeManyExposures) {
+                done += ((IConditionable)item).Conditions.OfType<LoopCondition>().FirstOrDefault()?.CompletedIterations ?? 0;
+            }
+        }
+        return done;
+    }
+
+    static IEnumerable<ISequenceItem> Walk(ISequenceContainer container) {
+        foreach (var item in container.Items) {
+            yield return item;
+            if (item is ISequenceContainer inner and not SmartExposure and not TakeManyExposures) {
+                foreach (var nested in Walk(inner)) {
+                    yield return nested;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// When the sequence should finish, by NINA's own estimates: the targets still to do, and what is left of
+    /// the current one. Null when NINA can't say (a target looping until a time, say).
+    /// </summary>
+    static DateTimeOffset? EstimatedEnd(IList<IDeepSkyObjectContainer> targets, IDeepSkyObjectContainer current, int doneInCurrent) {
+        try {
+            var left = TimeSpan.Zero;
+            foreach (var target in targets) {
+                if (target.Status is not (SequenceEntityStatus.CREATED or SequenceEntityStatus.RUNNING)) {
+                    continue;
+                }
+                var duration = target.GetEstimatedDuration();
+                if (ReferenceEquals(target, current) && PlannedFrames(target) is int planned && planned > 0) {
+                    duration *= Math.Max(0, 1 - (double)doneInCurrent / planned);
+                }
+                left += duration;
+            }
+            return left > TimeSpan.Zero && left < TimeSpan.FromHours(24) ? DateTimeOffset.UtcNow + left : null;
+        } catch (Exception) {
+            return null;
+        }
+    }
+
+    /// <summary>The frame as NINA shows it, scaled down to a JPEG small enough to send at every frame.</summary>
+    static byte[] Jpeg(BitmapSource image) {
+        try {
+            var scale = Math.Min(1.0, (double)PreviewWidth / image.PixelWidth);
+            BitmapSource small = scale < 1 ? new TransformedBitmap(image, new ScaleTransform(scale, scale)) : image;
+            if (small.Format != PixelFormats.Bgr24 && small.Format != PixelFormats.Gray8) {
+                small = new FormatConvertedBitmap(small, PixelFormats.Bgr24, null, 0);
+            }
+            foreach (var quality in new[] { 75, 55, 35 }) {
+                var encoder = new JpegBitmapEncoder { QualityLevel = quality };
+                encoder.Frames.Add(BitmapFrame.Create(small));
+                using var stream = new MemoryStream();
+                encoder.Save(stream);
+                if (stream.Length <= 280_000) {
+                    return stream.ToArray();
+                }
+            }
+        } catch (Exception e) {
+            Logger.Warning($"Astrographer: no preview for this frame: {e.Message}");
+        }
+        return null;
+    }
+
+    /// <summary>NINA's own work must never fail for this plugin's sake.</summary>
+    static void Safely(string what, Action action) {
+        try {
+            action();
+        } catch (Exception e) {
+            Logger.Error($"Astrographer: {what}", e);
+        }
+    }
+
+    public void Dispose() {
+        if (!started) {
+            return;
+        }
+        started = false;
+        ticks?.Stop();
+        if (sequenceHooked) {
+            sequenceHooked = false;
+            Safely("unhooking the sequence", () => {
+                sequence.SequenceStarting -= OnSequenceStarting;
+                sequence.SequenceFinished -= OnSequenceFinished;
+            });
+        }
+        Safely("unhooking image saves", () => images.ImageSaved -= OnImageSaved);
+        Safely("unhooking the guider", () => {
+            guider.GuidingStarted -= OnGuidingStarted;
+            guider.GuidingStopped -= OnGuidingStopped;
+        });
+        Safely("unhooking the mount", () => {
+            telescope.BeforeMeridianFlip -= OnBeforeFlip;
+            telescope.AfterMeridianFlip -= OnAfterFlip;
+        });
+        Safely("unhooking the safety monitor", () => safety.IsSafeChanged -= OnSafeChanged);
+        Safely("unhooking the focuser", () => focuser.RemoveConsumer(this));
+    }
+}
