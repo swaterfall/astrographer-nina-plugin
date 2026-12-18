@@ -25,6 +25,8 @@ public sealed class Connection : INotifyPropertyChanged, IDisposable {
 
     readonly string folder = Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "AstrographerPlugin");
     readonly Settings settings;
+    /// <summary>The server this run of NINA talks to; a change in the settings takes effect at the next start.</summary>
+    readonly string activeServer;
     CancellationTokenSource linking;
     string token;
     string state = "Not linked";
@@ -35,8 +37,14 @@ public sealed class Connection : INotifyPropertyChanged, IDisposable {
     public Connection() {
         Directory.CreateDirectory(folder);
         settings = Settings.Load(SettingsPath);
+        // a server saved before plain http was limited to the local network: back to astrographer.app
+        if (ServerAddress.Check(settings.Server).Server != settings.Server) {
+            settings.Server = null;
+            settings.Save(SettingsPath);
+        }
+        activeServer = settings.Server;
         token = ReadToken();
-        Api = new PluginApi(Http, settings.Server);
+        Api = new PluginApi(Http, activeServer);
         Queue = new EventQueue(Path.Combine(folder, "queue.jsonl"));
         Sender = new Sender(Queue, Api, () => token) { SendPreviews = settings.SendPreviews };
         Sender.Unlinked += () => OnUi(() => Forget("Unlinked in the Astrographer app. Link again to carry on."));
@@ -103,13 +111,13 @@ public sealed class Connection : INotifyPropertyChanged, IDisposable {
     public string Server {
         get => settings.Server ?? "";
         set {
-            var server = string.IsNullOrWhiteSpace(value) ? null : value.Trim().TrimEnd('/');
-            if (server == settings.Server) {
+            var (server, problem) = ServerAddress.Check(value);
+            if (problem != null) {
+                Detail = problem;
+                Changed();
                 return;
             }
-            if (server != null && !(Uri.TryCreate(server, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https")) {
-                Detail = "The server must be a web address, such as https://astrographer.app.";
-                Changed();
+            if (server == settings.Server) {
                 return;
             }
             settings.Server = server;
@@ -132,6 +140,11 @@ public sealed class Connection : INotifyPropertyChanged, IDisposable {
 
     async Task Link() {
         if (IsLinking) {
+            return;
+        }
+        if (settings.Server != activeServer) {
+            // a token is good only at the server that made it: link once NINA talks to the new one
+            Detail = "The server was changed. Restart NINA, then link.";
             return;
         }
         linking = new CancellationTokenSource();

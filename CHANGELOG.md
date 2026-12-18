@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0.1
+
+- The test server setting takes plain `http://` only for this computer or the local network; anywhere else it
+  must be `https://`, so the link's token never crosses the internet unencrypted.
+- After the server setting changes, linking waits until NINA has been restarted, so a link is always made with
+  the server the plugin will send to.
+
 ## 1.0.0.0
 
 The first release.

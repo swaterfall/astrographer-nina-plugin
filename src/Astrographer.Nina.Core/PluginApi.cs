@@ -24,7 +24,7 @@ public sealed class PluginApi {
 
     public PluginApi(HttpClient http, string? server = null) {
         this.http = http;
-        var root = string.IsNullOrWhiteSpace(server) ? DefaultServer : server.Trim().TrimEnd('/');
+        var root = ServerAddress.Check(server).Server ?? DefaultServer;
         baseUri = new Uri(root + Path);
     }
 
