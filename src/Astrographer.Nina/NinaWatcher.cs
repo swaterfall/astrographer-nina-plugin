@@ -13,6 +13,10 @@ using NINA.Profile.Interfaces;
 using NINA.Sequencer.Conditions;
 using NINA.Sequencer.Container;
 using NINA.Sequencer.Interfaces.Mediator;
+using NINA.Sequencer.Utility;
+using NINA.ViewModel.Interfaces;
+using NINA.ViewModel.Sequencer;
+using NINA.ViewModel.Sequencer.SimpleSequence;
 using NINA.Sequencer.SequenceItem;
 using NINA.Sequencer.SequenceItem.Imaging;
 using NINA.WPF.Base.Interfaces.Mediator;
@@ -20,9 +24,10 @@ using NINA.WPF.Base.Interfaces.Mediator;
 namespace Astrographer.Nina;
 
 /// <summary>
-/// Follows NINA through the night and tells the session tracker: the advanced sequence starting and
-/// finishing, each light frame saved (with its HFR, stars, guiding RMS and a small JPEG of it), autofocus
-/// runs, meridian flips, guiding stopping and starting, and the safety monitor. Only while linked.
+/// Follows NINA through the night and tells the session tracker: a sequence (the simple sequencer's or the
+/// advanced one) starting, getting past its checklist, and finishing, each light frame saved (with its HFR,
+/// stars, guiding RMS and a small JPEG of it), autofocus runs, meridian flips, guiding stopping and starting,
+/// and the safety monitor. Only while linked.
 /// </summary>
 [Export(typeof(NinaWatcher))]
 [PartCreationPolicy(CreationPolicy.Shared)]
@@ -40,6 +45,8 @@ public sealed class NinaWatcher : IFocuserConsumer {
     DispatcherTimer ticks;
     bool started;
     bool sequenceHooked;
+    /// <summary>The root of the sequence last started: the simple sequencer's or the advanced one's.</summary>
+    ISequenceRootContainer running;
 
     [ImportingConstructor]
     public NinaWatcher(
@@ -71,6 +78,7 @@ public sealed class NinaWatcher : IFocuserConsumer {
         // On NINA's UI thread: plugins may be started on another one, with no dispatcher running.
         ticks = new DispatcherTimer(TimeSpan.FromSeconds(10), DispatcherPriority.Background, (_, _) => {
             HookSequence();
+            Safely("sequence running", CheckRunning);
             Safely("tick", Tracker.Tick);
         }, System.Windows.Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher);
         Safely("hooking image saves", () => images.ImageSaved += OnImageSaved);
@@ -108,19 +116,36 @@ public sealed class NinaWatcher : IFocuserConsumer {
             return;
         }
         sequenceHooked = true;
-        Logger.Info("Astrographer: following the advanced sequence");
+        Logger.Info("Astrographer: following the sequencer");
     }
 
     Task OnSequenceStarting(object sender, EventArgs args) {
         Safely("sequence starting", () => {
+            running = sender switch {
+                ISimpleSequenceVM simple => simple.Sequencer?.MainContainer,
+                ISequence2VM advanced => advanced.Sequencer?.MainContainer,
+                _ => null,
+            };
             var targets = Targets();
-            Tracker.SequenceStarting(profiles.ActiveProfile?.Name, targets.Select(t => t.Target?.TargetName ?? ""), EstimatedEnd(targets, null, 0));
+            Tracker.SequenceStarting(profiles.ActiveProfile?.Name, targets.Select(t => t.Target?.TargetName ?? ""), EstimatedEnd(targets));
         });
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// NINA says a sequence is starting before its checklist, which can stop it. Once the sequence's root has
+    /// moved on from CREATED it has got past that and is running.
+    /// </summary>
+    void CheckRunning() {
+        if (Tracker.SequencePending && running != null && running.Status != SequenceEntityStatus.CREATED) {
+            Tracker.SequenceRunning(EstimatedEnd(Targets()));
+        }
+    }
+
     Task OnSequenceFinished(object sender, EventArgs args) {
         Safely("sequence finished", () => {
+            // one that ran between two ticks still counts
+            CheckRunning();
             var (reason, error) = Outcome(Targets());
             Tracker.SequenceFinished(reason, error);
         });
@@ -134,9 +159,9 @@ public sealed class NinaWatcher : IFocuserConsumer {
             }
             var meta = args.MetaData;
             var name = meta?.Target?.Name;
-            var container = Targets().FirstOrDefault(t => t.Target?.TargetName == name);
-            var planned = container == null ? null : PlannedFrames(container);
-            var done = container == null ? 0 : CompletedFrames(container);
+            var targets = Targets();
+            var container = targets.FirstOrDefault(t => t.Target?.TargetName == name);
+            var planned = container == null ? null : Plan.Frames(Steps(container));
             var rms = meta?.Image?.RecordedRMS;
             var coordinates = meta?.Target?.Coordinates;
             var frame = new Frame {
@@ -152,7 +177,7 @@ public sealed class NinaWatcher : IFocuserConsumer {
                 RmsArcsec = rms != null && rms.Total > 0 ? rms.Total * rms.Scale : null,
                 Temperature = meta?.Camera?.Temperature,
                 FramesPlanned = planned,
-                EstimatedEnd = EstimatedEnd(Targets(), container, done),
+                EstimatedEnd = EstimatedEnd(targets),
             };
             var saved = Tracker.FrameSaved(frame);
             if (saved != null && connection.SendPreviews && args.Image != null) {
@@ -196,10 +221,17 @@ public sealed class NinaWatcher : IFocuserConsumer {
 
     public void UpdateDeviceInfo(FocuserInfo deviceInfo) { }
 
-    /// <summary>The advanced sequence's targets, in order.</summary>
+    /// <summary>
+    /// The targets of the sequence last started, in order; with none started, the advanced sequence's, then the
+    /// simple sequencer's.
+    /// </summary>
     IList<IDeepSkyObjectContainer> Targets() {
         try {
-            return sequence.GetAllTargetsInAdvancedSequence() ?? [];
+            if (running != null) {
+                return ItemUtility.LookForTargetsDownwards(running) ?? [];
+            }
+            var advanced = sequence.GetAllTargetsInAdvancedSequence() ?? [];
+            return advanced.Count > 0 ? advanced : sequence.GetAllTargetsInSimpleSequence() ?? [];
         } catch (Exception) {
             return [];
         }
@@ -218,34 +250,30 @@ public sealed class NinaWatcher : IFocuserConsumer {
         return (left ? "stopped" : "finished", null);
     }
 
-    /// <summary>The light frames a target's exposure steps plan: their loop counts added up.</summary>
-    static int? PlannedFrames(ISequenceContainer container) {
-        var total = 0;
+    /// <summary>
+    /// A target's exposure steps: the advanced sequencer's Smart Exposure and Take Many Exposures, and the
+    /// simple sequencer's rows that are switched on. Each plans its loop's iterations.
+    /// </summary>
+    static List<ExposureStep> Steps(ISequenceContainer container) {
+        var steps = new List<ExposureStep>();
         foreach (var item in Walk(container)) {
-            if (item is SmartExposure or TakeManyExposures) {
-                var loop = ((IConditionable)item).Conditions.OfType<LoopCondition>().FirstOrDefault();
-                if (loop != null) {
-                    total += loop.Iterations;
-                }
+            var (loop, exposure) = item switch {
+                SmartExposure smart => (smart.GetLoopCondition() as LoopCondition, smart.GetTakeExposure() as TakeExposure),
+                TakeManyExposures many => (many.GetLoopCondition() as LoopCondition, many.GetTakeExposure() as TakeExposure),
+                ISimpleExposure row when row.Enabled => (row.GetLoopCondition() as LoopCondition, row.GetTakeExposure() as TakeExposure),
+                _ => (null, null),
+            };
+            if (loop != null && item.Status != SequenceEntityStatus.DISABLED) {
+                steps.Add(new ExposureStep(loop.Iterations, loop.CompletedIterations, exposure?.ExposureTime ?? double.NaN));
             }
         }
-        return total > 0 ? total : null;
-    }
-
-    static int CompletedFrames(ISequenceContainer container) {
-        var done = 0;
-        foreach (var item in Walk(container)) {
-            if (item is SmartExposure or TakeManyExposures) {
-                done += ((IConditionable)item).Conditions.OfType<LoopCondition>().FirstOrDefault()?.CompletedIterations ?? 0;
-            }
-        }
-        return done;
+        return steps;
     }
 
     static IEnumerable<ISequenceItem> Walk(ISequenceContainer container) {
         foreach (var item in container.Items) {
             yield return item;
-            if (item is ISequenceContainer inner and not SmartExposure and not TakeManyExposures) {
+            if (item is ISequenceContainer inner and not SmartExposure and not TakeManyExposures and not ISimpleExposure) {
                 foreach (var nested in Walk(inner)) {
                     yield return nested;
                 }
@@ -254,23 +282,16 @@ public sealed class NinaWatcher : IFocuserConsumer {
     }
 
     /// <summary>
-    /// When the sequence should finish, by NINA's own estimates: the targets still to do, and what is left of
-    /// the current one. Null when NINA can't say (a target looping until a time, say).
+    /// When the sequence should finish: the frames its targets still have to take (see <see cref="Plan"/>).
+    /// Null when that can't be told (a target looping until a time, say).
     /// </summary>
-    static DateTimeOffset? EstimatedEnd(IList<IDeepSkyObjectContainer> targets, IDeepSkyObjectContainer current, int doneInCurrent) {
+    DateTimeOffset? EstimatedEnd(IList<IDeepSkyObjectContainer> targets) {
         try {
-            var left = TimeSpan.Zero;
-            foreach (var target in targets) {
-                if (target.Status is not (SequenceEntityStatus.CREATED or SequenceEntityStatus.RUNNING)) {
-                    continue;
-                }
-                var duration = target.GetEstimatedDuration();
-                if (ReferenceEquals(target, current) && PlannedFrames(target) is int planned && planned > 0) {
-                    duration *= Math.Max(0, 1 - (double)doneInCurrent / planned);
-                }
-                left += duration;
-            }
-            return left > TimeSpan.Zero && left < TimeSpan.FromHours(24) ? DateTimeOffset.UtcNow + left : null;
+            var steps = targets
+                .Where(target => target.Status is SequenceEntityStatus.CREATED or SequenceEntityStatus.RUNNING)
+                .SelectMany(target => Steps(target));
+            var download = profiles.ActiveProfile?.SequenceSettings?.EstimatedDownloadTime ?? TimeSpan.Zero;
+            return Plan.Remaining(steps, download) is TimeSpan left ? DateTimeOffset.UtcNow + left : null;
         } catch (Exception) {
             return null;
         }

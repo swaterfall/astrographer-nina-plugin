@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <Deterministic>true</Deterministic>
     <NinaPackageVersion>3.2.0.9001</NinaPackageVersion>
-    <Version>1.0.0.1</Version>
+    <Version>1.0.0.2</Version>
     <Authors>Waterfall Labs</Authors>
     <Company>Waterfall Labs LTD</Company>
     <Copyright>Copyright © 2026 Waterfall Labs LTD</Copyright>

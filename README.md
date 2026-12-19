@@ -19,9 +19,10 @@ The plugin is free and needs a free Astrographer account. It needs NINA 3.2 or l
 2. Open Options › Plugins › Astrographer Mobile Notifications and press **Link**. A code like `ABC-123` shows.
 3. In the Astrographer app, open Account › NINA › Connect NINA and type the code.
 
-From then on each session shows on your phone: every run of the advanced sequence, and light frames saved
-outside a sequence (that session ends after 30 minutes without another light frame). Snapshots, flats and
-darks never start one.
+From then on each session shows on your phone: every run of a sequence, from the simple sequencer or the
+advanced one, and light frames saved outside a sequence (that session ends after 30 minutes without another
+light frame). A sequence that NINA's pre-sequence checklist stops never starts one, and nor do snapshots,
+flats and darks.
 
 ### What it sends, and where
 
@@ -43,6 +44,7 @@ Astrographer's privacy policy: <https://astrographer.app/privacy/>.
     else to send, so the server can tell a quiet spell from a computer gone silent.
   - `EventQueue` and `Sender`: events kept in a file until sent, with retries that back off up to 5 minutes;
     only the newest preview, sent after its frame.
+  - `Plan`: a sequence's exposure steps added up into the frames planned and the time left.
 - `src/Astrographer.Nina`: the plugin NINA loads (.NET 8, WPF).
   - `NinaWatcher`: hooks NINA's sequence, image-saved, guider, mount, safety monitor and focuser events;
     works out planned frames and the estimated end from the sequence; shrinks each frame to a JPEG.

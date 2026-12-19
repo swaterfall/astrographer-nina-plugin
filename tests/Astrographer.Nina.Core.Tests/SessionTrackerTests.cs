@@ -15,6 +15,12 @@ public class SessionTrackerTests {
     static Frame Light(string target, string filter = "L", double hfr = 2.1) =>
         new() { ImageType = "LIGHT", Target = target, Filter = filter, ExposureSeconds = 300, Hfr = hfr, Stars = 640, RmsArcsec = 0.62, FramesPlanned = 40 };
 
+    // NINA saying a sequence is starting, then it getting past its checklist
+    void Start(string? profile, IEnumerable<string> targets, DateTimeOffset? estimatedEnd) {
+        tracker.SequenceStarting(profile, targets, estimatedEnd);
+        tracker.SequenceRunning();
+    }
+
     // what happened, without the heartbeats that say nothing has
     List<string> Types() => sent.Select(e => e.Type).Where(type => type != "heartbeat").ToList();
 
@@ -22,7 +28,7 @@ public class SessionTrackerTests {
 
     [Fact]
     public void A_night_becomes_numbered_events_of_one_session() {
-        tracker.SequenceStarting("Esprit 100", ["M31", "NGC 7000"], clock.AddHours(6));
+        Start("Esprit 100", ["M31", "NGC 7000"], clock.AddHours(6));
         tracker.FrameSaved(Light("M31"));
         tracker.FrameSaved(Light("M31"));
         tracker.FrameSaved(Light("NGC 7000", "Ha"));
@@ -53,7 +59,7 @@ public class SessionTrackerTests {
         tracker.AutofocusFinished(true, 10234, "L");
         Assert.Null(tracker.FrameSaved(Light("M31") with { ImageType = "SNAPSHOT" }));
         Assert.Empty(sent);
-        tracker.SequenceStarting(null, [], null);
+        Start(null, [], null);
         Assert.Null(tracker.FrameSaved(Light("M31") with { ImageType = "FLAT" }));
         Assert.Equal(["session_started"], Types());
     }
@@ -84,7 +90,7 @@ public class SessionTrackerTests {
     public void A_sequence_started_after_shots_by_hand_carries_their_session_on() {
         tracker.FrameSaved(Light("M31"));
         clock += TimeSpan.FromMinutes(5);
-        tracker.SequenceStarting("Esprit 100", ["M31"], clock.AddHours(6));
+        Start("Esprit 100", ["M31"], clock.AddHours(6));
         tracker.FrameSaved(Light("M31"));
         // a sequence session is not ended by a gap
         clock += TimeSpan.FromHours(1);
@@ -99,7 +105,7 @@ public class SessionTrackerTests {
 
     [Fact]
     public void Unknown_numbers_are_left_out() {
-        tracker.SequenceStarting(null, [], null);
+        Start(null, [], null);
         tracker.FrameSaved(new Frame { Target = "M42", ExposureSeconds = double.NaN, Hfr = double.NaN, Stars = 0 });
         var frame = sent.Last().Data;
         Assert.False(frame.ContainsKey("hfr"));
@@ -110,7 +116,7 @@ public class SessionTrackerTests {
 
     [Fact]
     public void Guiding_is_lost_only_after_the_grace_and_not_while_NINA_paused_it() {
-        tracker.SequenceStarting(null, [], null);
+        Start(null, [], null);
         tracker.GuidingStarted();
 
         // an autofocus run pauses guiding for minutes: that is no loss
@@ -139,7 +145,7 @@ public class SessionTrackerTests {
 
     [Fact]
     public void A_rig_without_a_guider_never_loses_guiding() {
-        tracker.SequenceStarting(null, [], null);
+        Start(null, [], null);
         tracker.GuidingStopped();
         clock += TimeSpan.FromMinutes(10);
         tracker.Tick();
@@ -148,7 +154,7 @@ public class SessionTrackerTests {
 
     [Fact]
     public void Safety_is_sent_when_it_changes() {
-        tracker.SequenceStarting(null, [], null);
+        Start(null, [], null);
         tracker.SafetyChanged(true);
         tracker.SafetyChanged(false);
         tracker.SafetyChanged(false);
@@ -158,9 +164,9 @@ public class SessionTrackerTests {
 
     [Fact]
     public void An_error_says_what_went_wrong_and_a_new_sequence_ends_one_left_running() {
-        tracker.SequenceStarting(null, [], null);
+        Start(null, [], null);
         var first = tracker.Session;
-        tracker.SequenceStarting(null, [], null);
+        Start(null, [], null);
         Assert.Equal("stopped", (string?)sent.Single(e => e.Type == "session_ended" && e.Session == first).Data["reason"]);
         Assert.NotEqual(first, tracker.Session);
 
@@ -173,7 +179,7 @@ public class SessionTrackerTests {
 
     [Fact]
     public void A_meridian_flip_pauses_the_guiding_clock_too() {
-        tracker.SequenceStarting(null, [], null);
+        Start(null, [], null);
         tracker.GuidingStarted();
         tracker.MeridianFlipStarting();
         tracker.GuidingStopped();
@@ -188,7 +194,7 @@ public class SessionTrackerTests {
 
     [Fact]
     public void An_autofocus_run_that_never_succeeded_is_reported_failed_once_the_night_moves_on() {
-        tracker.SequenceStarting(null, [], null);
+        Start(null, [], null);
         tracker.AutofocusStarting();
         tracker.AutofocusFinished(true, 10400, "L");
         // this one fails: NINA says nothing, and the next frame comes
@@ -203,7 +209,7 @@ public class SessionTrackerTests {
 
     [Fact]
     public void A_quiet_spell_sends_a_heartbeat_every_five_minutes() {
-        tracker.SequenceStarting("Esprit 100", ["M31"], null);
+        Start("Esprit 100", ["M31"], null);
         tracker.FrameSaved(Light("M31"));
         // a 20 minute exposure: ticks every few seconds, a heartbeat each time 5 minutes pass without a word
         for (var i = 0; i < 20 * 12; i++) {
@@ -221,5 +227,53 @@ public class SessionTrackerTests {
         tracker.Tick();
         // and nothing once the night has ended
         Assert.Equal("session_ended", sent.Last().Type);
+    }
+
+    [Fact]
+    public void A_sequence_stopped_at_NINAs_checklist_sends_nothing() {
+        tracker.SequenceStarting("Default", [], null);
+        Assert.True(tracker.SequencePending);
+        Assert.False(tracker.InSession);
+        clock = clock.AddSeconds(30);
+        tracker.Tick();
+        tracker.SequenceFinished("finished", null);
+
+        Assert.Empty(sent);
+        Assert.False(tracker.SequencePending);
+    }
+
+    [Fact]
+    public void A_sequence_begins_once_running_with_its_end_worked_out_again() {
+        tracker.SequenceStarting("Default", ["M42"], null);
+        Assert.Empty(sent);
+        tracker.SequenceRunning(clock.AddMinutes(45));
+        tracker.SequenceRunning();
+
+        Assert.Equal(["session_started"], Types());
+        Assert.Equal("M42", (string?)sent[0].Data["targets"]![0]);
+        Assert.NotNull(sent[0].Data["estimated_end"]);
+    }
+
+    [Fact]
+    public void A_sequence_not_yet_seen_running_begins_at_its_first_light_frame() {
+        tracker.SequenceStarting("Default", ["M42"], null);
+        tracker.FrameSaved(Light("M42"));
+        tracker.SequenceFinished("finished", null);
+
+        Assert.Equal(["session_started", "target_started", "frame_saved", "session_ended"], Types());
+        Assert.Equal("Default", (string?)sent[0].Data["profile"]);
+        Assert.Equal(1, (int?)sent[3].Data["frames"]);
+    }
+
+    [Fact]
+    public void A_sequence_cancelled_at_its_checklist_leaves_the_shots_by_hand_going() {
+        tracker.FrameSaved(Light("M42"));
+        var session = tracker.Session;
+        tracker.SequenceStarting("Default", ["M42"], null);
+        tracker.SequenceFinished("finished", null);
+        tracker.FrameSaved(Light("M42"));
+
+        Assert.Equal(session, tracker.Session);
+        Assert.Equal(["session_started", "target_started", "frame_saved", "frame_saved"], Types());
     }
 }

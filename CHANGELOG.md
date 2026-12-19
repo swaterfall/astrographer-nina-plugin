@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.0.2
+
+- Follows NINA's simple sequencer as well as the advanced one: its targets, the frames it plans (shown as
+  12/50) and when it should finish.
+- A sequence that NINA's pre-sequence checklist stops, or that is cancelled there, no longer shows on the phone
+  as a finished night with no frames: a session starts only once the sequence is really running, or at its
+  first light frame.
+- The estimated end now comes from the frames still to take (each exposure plus the profile's estimated
+  download time), for both sequencers. Before, NINA gave no estimate and none was shown.
+
 ## 1.0.0.1
 
 - The test server setting takes plain `http://` only for this computer or the local network; anywhere else it

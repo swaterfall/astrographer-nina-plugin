@@ -2,7 +2,10 @@ namespace Astrographer.Nina.Core;
 
 /// <summary>
 /// What NINA reports through the night, turned into the events Astrographer's server takes. A
-/// session is one run of the advanced sequence, from its start to its end. A light frame saved outside a
+/// session is one run of a sequence (the simple sequencer's or the advanced one), from its start to its end.
+/// NINA says a sequence is starting before its pre-sequence checklist, which can stop it then and there, so a
+/// session begins only once the sequence is really running (<see cref="SequenceRunning"/>, or its first light
+/// frame), and a sequence that never ran sends nothing. A light frame saved outside a
 /// sequence (by hand, or by anything that doesn't run the sequencer) starts a session of its own, with no plan,
 /// which ends once no light frame has come for <see cref="LooseSessionGap"/>; a sequence started meanwhile
 /// takes it over, so the shots before it count towards the night. Nothing else is sent outside a session.
@@ -39,6 +42,8 @@ public sealed class SessionTracker {
     bool flipping;
     bool? safe;
     DateTimeOffset lastSent;
+    /// <summary>A sequence NINA said was starting, not yet seen running.</summary>
+    PendingStart? pending;
     /// <summary>The session was started by a frame, not by a sequence.</summary>
     bool loose;
     DateTimeOffset lastFrameAt;
@@ -56,19 +61,47 @@ public sealed class SessionTracker {
         get { lock (gate) return session; }
     }
 
+    /// <summary>
+    /// NINA is about to start a sequence. Nothing is sent yet: its checklist may still stop it. The session
+    /// begins at <see cref="SequenceRunning"/>, or at its first light frame.
+    /// </summary>
     public void SequenceStarting(string? profile, IEnumerable<string> targets, DateTimeOffset? estimatedEnd) {
+        lock (gate) pending = new PendingStart(profile, targets.ToList(), estimatedEnd);
+    }
+
+    /// <summary>
+    /// The sequence NINA said was starting is running (it got past its checklist), with its end worked out
+    /// again now that it has begun.
+    /// </summary>
+    public void SequenceRunning(DateTimeOffset? estimatedEnd = null) {
         lock (gate) {
-            if (session != null && loose) {
-                // the shots taken by hand were the start of this night: the sequence carries the session on
-                loose = false;
-            } else {
-                if (session != null) {
-                    End("stopped", null);
-                }
-                Begin();
+            if (pending != null && estimatedEnd != null) {
+                pending = pending with { EstimatedEnd = estimatedEnd };
             }
-            Emit("session_started", new EventData().Add("profile", profile).Add("targets", targets).Add("estimated_end", estimatedEnd));
+            BeginPending();
         }
+    }
+
+    /// <summary>A sequence NINA said was starting and that hasn't been seen running yet.</summary>
+    public bool SequencePending {
+        get { lock (gate) return pending != null; }
+    }
+
+    void BeginPending() {
+        if (pending is not PendingStart start) {
+            return;
+        }
+        pending = null;
+        if (session != null && loose) {
+            // the shots taken by hand were the start of this night: the sequence carries the session on
+            loose = false;
+        } else {
+            if (session != null) {
+                End("stopped", null);
+            }
+            Begin();
+        }
+        Emit("session_started", new EventData().Add("profile", start.Profile).Add("targets", start.Targets).Add("estimated_end", start.EstimatedEnd));
     }
 
     void Begin() {
@@ -92,6 +125,7 @@ public sealed class SessionTracker {
             if (!frame.IsLight) {
                 return null;
             }
+            BeginPending();
             if (session == null) {
                 Begin();
                 loose = true;
@@ -249,6 +283,11 @@ public sealed class SessionTracker {
     /// <summary>The sequence ended: finished, stopped (cancelled), or error, with what went wrong.</summary>
     public void SequenceFinished(string reason, string? error) {
         lock (gate) {
+            if (pending != null) {
+                // it never got going (cancelled at NINA's checklist, say): nothing to tell
+                pending = null;
+                return;
+            }
             if (session != null) {
                 End(reason, error);
             }
@@ -275,6 +314,8 @@ public sealed class SessionTracker {
         return e;
     }
 }
+
+sealed record PendingStart(string? Profile, List<string> Targets, DateTimeOffset? EstimatedEnd);
 
 /// <summary>A saved frame, as NINA describes it.</summary>
 public sealed record Frame {
