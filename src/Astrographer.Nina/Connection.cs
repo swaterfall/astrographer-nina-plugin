@@ -46,7 +46,7 @@ public sealed class Connection : INotifyPropertyChanged, IDisposable {
         token = ReadToken();
         Api = new PluginApi(Http, activeServer);
         Queue = new EventQueue(Path.Combine(folder, "queue.jsonl"));
-        Sender = new Sender(Queue, Api, () => token) { SendPreviews = settings.SendPreviews };
+        Sender = new Sender(Queue, Api, () => token) { SendPreviews = settings.PreviewsOn };
         Sender.Unlinked += () => OnUi(() => Forget("Unlinked in the Astrographer app. Link again to carry on."));
         Sender.Status += text => OnUi(() => LastSent = text);
         Tracker = new SessionTracker(e => {
@@ -85,9 +85,9 @@ public sealed class Connection : INotifyPropertyChanged, IDisposable {
     public string LastSent { get => lastSent; private set => Set(ref lastSent, value); }
 
     public bool SendPreviews {
-        get => settings.SendPreviews;
+        get => settings.PreviewsOn;
         set {
-            settings.SendPreviews = value;
+            settings.PreviewsOn = value;
             Sender.SendPreviews = value;
             settings.Save(SettingsPath);
             Changed();
@@ -194,6 +194,7 @@ public sealed class Connection : INotifyPropertyChanged, IDisposable {
         token = null;
         File.Delete(TokenPath);
         Queue.Clear();
+        Sender.ClearPreview();
         State = "Not linked";
         Detail = why;
         Refresh();
@@ -273,7 +274,11 @@ public sealed class Connection : INotifyPropertyChanged, IDisposable {
         public string Server { get; set; }
         public string Username { get; set; } = "";
         public string ComputerName { get; set; } = Environment.MachineName;
-        public bool SendPreviews { get; set; } = true;
+        /// <summary>
+        /// Off until the user ticks it. Up to 1.0.0.2 this was SendPreviews, on by default and saved as on without
+        /// anyone choosing it, so that old value is not read.
+        /// </summary>
+        public bool PreviewsOn { get; set; }
 
         public static Settings Load(string path) {
             try {

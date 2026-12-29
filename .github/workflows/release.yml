@@ -1,0 +1,27 @@
+name: Release
+# A tag v<version> builds that commit and publishes the zip NINA installs.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: The tag is the version
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props)"
+      - run: ./package.sh
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          zip="artifacts/AstrographerMobileNotifications-$version.zip"
+          awk -v v="$version" '/^## /{on=($2==v);next} on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          printf '\nSHA-256: `%s`\n' "$(sha256sum "$zip" | cut -d' ' -f1 | tr a-f A-F)" >> "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" "$zip" --verify-tag --title "$version" --notes-file "$RUNNER_TEMP/notes.md"

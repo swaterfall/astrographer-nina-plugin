@@ -22,7 +22,7 @@ public class DevServerTests {
         Assert.NotNull(await api.Me(token, default));
 
         var queue = new EventQueue(Path.Combine(folder, "queue.jsonl"));
-        using var sender = new Sender(queue, api, () => token);
+        using var sender = new Sender(queue, api, () => token) { SendPreviews = true };
         // a refused batch is let go (so it can't block the night), which would hide it here
         var problems = new List<string>();
         sender.Status += status => {

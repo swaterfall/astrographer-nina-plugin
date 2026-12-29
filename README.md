@@ -9,7 +9,7 @@ A plugin for [N.I.N.A.](https://nighttime-imaging.eu/) that sends your imaging s
 - **Push notifications** when guiding is lost, focus goes soft, an autofocus run fails, conditions turn unsafe,
   the sequence stops with an error, NINA goes quiet (the computer, NINA or its internet may be down), and when
   the night is done.
-- **Frame previews**, if you turn them on: a small JPEG of each new frame on the session's page in the app.
+- **Frame previews**, off unless you turn them on: a small JPEG of each new frame on the session's page in the app.
 
 The plugin is free and needs a free Astrographer account. It needs NINA 3.2 or later.
 
@@ -61,7 +61,9 @@ Builds on Windows, macOS or Linux (`EnableWindowsTargeting`), though only Window
     dotnet test tests/Astrographer.Nina.Core.Tests
 
 `./package.sh` runs the tests, builds the release and zips it as
-`artifacts/AstrographerMobileNotifications-<version>.zip`, printing its SHA-256 for the manifest. To install
+`artifacts/AstrographerMobileNotifications-<version>.zip`, printing its SHA-256. With changes not committed the
+zip's name ends in `-dev`: it is for trying out, not for releasing. Pushing a tag `v<version>` releases: GitHub
+Actions runs the same script on that commit and publishes the zip, with its SHA-256 for the manifest. To install
 a build by hand, unzip it into `%LOCALAPPDATA%\NINA\Plugins\3.0.0\Astrographer Mobile Notifications\` and
 restart NINA. The server is astrographer.app unless set under Advanced on the plugin's page.
 

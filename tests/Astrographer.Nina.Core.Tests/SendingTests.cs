@@ -92,6 +92,7 @@ public class SendingTests : IDisposable {
     public async Task A_preview_follows_its_frame_and_only_the_newest_goes() {
         var queue = new EventQueue(QueuePath);
         using var sender = NewSender(queue);
+        sender.SendPreviews = true;
         queue.Add(Event(4));
         sender.Preview(new FramePreview("s1", DateTimeOffset.UtcNow, "M31", "L", [0xFF, 0xD8, 0xFF, 1]), 4);
         sender.Preview(new FramePreview("s1", DateTimeOffset.UtcNow, "M31", "L", [0xFF, 0xD8, 0xFF, 2]), 4);
@@ -105,11 +106,42 @@ public class SendingTests : IDisposable {
         Assert.Equal(("M31", "L", "s1"), ((string?)preview["target"], (string?)preview["filter"], (string?)preview["session"]));
     }
 
+    static FramePreview AnyPreview => new("s1", DateTimeOffset.UtcNow, "M31", "L", [0xFF, 0xD8, 0xFF]);
+
     [Fact]
-    public async Task No_previews_when_switched_off_and_nothing_at_all_without_a_token() {
+    public async Task Unlinking_drops_the_waiting_preview_so_the_next_account_never_gets_it() {
         var queue = new EventQueue(QueuePath);
         using var sender = NewSender(queue);
+        sender.SendPreviews = true;
+        sender.Preview(AnyPreview, 0);
+
+        token = null;
+        sender.ClearPreview();
+        // a frame that was still being shrunk when the link went
+        sender.Preview(AnyPreview, 1);
+
+        token = "nina_another_account";
+        Assert.False(await sender.SendSome(default));
+        Assert.Empty(server.Requests);
+    }
+
+    [Fact]
+    public async Task Switching_previews_off_drops_the_one_waiting() {
+        var queue = new EventQueue(QueuePath);
+        using var sender = NewSender(queue);
+        sender.SendPreviews = true;
+        sender.Preview(AnyPreview, 0);
         sender.SendPreviews = false;
+
+        Assert.False(await sender.SendSome(default));
+        Assert.Empty(server.Requests);
+    }
+
+    [Fact]
+    public async Task No_previews_unless_switched_on_and_nothing_at_all_without_a_token() {
+        var queue = new EventQueue(QueuePath);
+        using var sender = NewSender(queue);
+        Assert.False(sender.SendPreviews);
         sender.Preview(new FramePreview("s1", DateTimeOffset.UtcNow, null, null, [0xFF, 0xD8, 0xFF]), 0);
         Assert.False(await sender.SendSome(default));
 

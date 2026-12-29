@@ -17,6 +17,7 @@ public sealed class Sender : IDisposable {
     readonly object gate = new();
     FramePreview? preview;
     int previewSeq;
+    bool sendPreviews;
     Task? loop;
 
     public Sender(EventQueue queue, PluginApi api, Func<string?> token) {
@@ -32,7 +33,18 @@ public sealed class Sender : IDisposable {
     /// <summary>What happened last: a sentence for the plugin's page.</summary>
     public event Action<string>? Status;
 
-    public bool SendPreviews { get; set; } = true;
+    /// <summary>Whether frames' previews are sent. Off until the user turns it on; turning it off drops one waiting.</summary>
+    public bool SendPreviews {
+        get { lock (gate) return sendPreviews; }
+        set {
+            lock (gate) {
+                sendPreviews = value;
+                if (!value) {
+                    preview = null;
+                }
+            }
+        }
+    }
 
     public void Start() {
         loop ??= Task.Run(() => Run(stop.Token));
@@ -46,14 +58,23 @@ public sealed class Sender : IDisposable {
 
     /// <summary>The newest frame's preview, to follow its frame_saved event (seq).</summary>
     public void Preview(FramePreview frame, int seq) {
-        if (!SendPreviews) {
-            return;
-        }
         lock (gate) {
+            // unlinked while the frame was being shrunk: it must not wait for whoever links next
+            if (!sendPreviews || token() == null) {
+                return;
+            }
             preview = frame;
             previewSeq = seq;
         }
         Wake();
+    }
+
+    /// <summary>
+    /// Drops the preview waiting to go, when this computer is unlinked: it belongs to the account that was linked.
+    /// Call it once the token is gone, so that no other can be kept after it.
+    /// </summary>
+    public void ClearPreview() {
+        lock (gate) preview = null;
     }
 
     async Task Run(CancellationToken cancel) {

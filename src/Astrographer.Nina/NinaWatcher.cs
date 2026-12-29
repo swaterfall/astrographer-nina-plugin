@@ -45,7 +45,7 @@ public sealed class NinaWatcher : IFocuserConsumer {
     DispatcherTimer ticks;
     bool started;
     bool sequenceHooked;
-    /// <summary>The root of the sequence last started: the simple sequencer's or the advanced one's.</summary>
+    /// <summary>The root of the sequence under way, the simple sequencer's or the advanced one's; null outside one.</summary>
     ISequenceRootContainer running;
 
     [ImportingConstructor]
@@ -149,6 +149,8 @@ public sealed class NinaWatcher : IFocuserConsumer {
             var (reason, error) = Outcome(Targets());
             Tracker.SequenceFinished(reason, error);
         });
+        // its targets and plan say nothing of frames taken after it
+        running = null;
         return Task.CompletedTask;
     }
 
@@ -159,7 +161,8 @@ public sealed class NinaWatcher : IFocuserConsumer {
             }
             var meta = args.MetaData;
             var name = meta?.Target?.Name;
-            var targets = Targets();
+            // a frame taken outside a sequence has no plan, whatever the sequencer has loaded
+            IList<IDeepSkyObjectContainer> targets = running == null ? [] : Targets();
             var container = targets.FirstOrDefault(t => t.Target?.TargetName == name);
             var planned = container == null ? null : Plan.Frames(Steps(container));
             var rms = meta?.Image?.RecordedRMS;
@@ -222,13 +225,13 @@ public sealed class NinaWatcher : IFocuserConsumer {
     public void UpdateDeviceInfo(FocuserInfo deviceInfo) { }
 
     /// <summary>
-    /// The targets of the sequence last started, in order; with none started, the advanced sequence's, then the
-    /// simple sequencer's.
+    /// The targets of the sequence under way, in order; when its root isn't known, the advanced sequence's, then
+    /// the simple sequencer's.
     /// </summary>
     IList<IDeepSkyObjectContainer> Targets() {
         try {
-            if (running != null) {
-                return ItemUtility.LookForTargetsDownwards(running) ?? [];
+            if (running is ISequenceRootContainer root) {
+                return ItemUtility.LookForTargetsDownwards(root) ?? [];
             }
             var advanced = sequence.GetAllTargetsInAdvancedSequence() ?? [];
             return advanced.Count > 0 ? advanced : sequence.GetAllTargetsInSimpleSequence() ?? [];

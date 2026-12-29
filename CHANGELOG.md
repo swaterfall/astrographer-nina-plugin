@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.0.3
+
+- Frame previews are off until you turn them on, as the README always said. They were on by default; anyone who
+  wants them ticks "Send a small preview of each frame" on the plugin's page, once, after updating.
+- Unlinking, or turning previews off, drops a preview still waiting to be sent, so it can never go to another
+  account linked later.
+- Light frames saved outside a sequence no longer take a plan or an end time from one that has finished, or
+  that is only loaded.
+- Releases are built by GitHub Actions from the version's tag, so the assemblies name the commit they came from.
+
 ## 1.0.0.2
 
 - Follows NINA's simple sequencer as well as the advanced one: its targets, the frames it plans (shown as
