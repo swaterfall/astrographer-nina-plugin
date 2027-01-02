@@ -6,8 +6,10 @@ using System.Windows.Threading;
 using Astrographer.Nina.Core;
 using NINA.Core.Enum;
 using NINA.Core.Utility;
+using NINA.Equipment.Equipment.MyCamera;
 using NINA.Equipment.Equipment.MyFocuser;
 using NINA.Equipment.Interfaces.Mediator;
+using NINA.Equipment.Model;
 using NINA.Equipment.Interfaces.ViewModel;
 using NINA.Profile.Interfaces;
 using NINA.Sequencer.Conditions;
@@ -25,13 +27,13 @@ namespace Astrographer.Nina;
 
 /// <summary>
 /// Follows NINA through the night and tells the session tracker: a sequence (the simple sequencer's or the
-/// advanced one) starting, getting past its checklist, and finishing, each light frame saved (with its HFR,
-/// stars, guiding RMS and a small JPEG of it), autofocus runs, meridian flips, guiding stopping and starting,
+/// advanced one) starting, getting past its checklist, and finishing, each of its light exposures starting, each
+/// light frame saved (with its HFR, stars, guiding RMS and a small JPEG of it), autofocus runs, meridian flips, guiding stopping and starting,
 /// and the safety monitor. Only while linked.
 /// </summary>
 [Export(typeof(NinaWatcher))]
 [PartCreationPolicy(CreationPolicy.Shared)]
-public sealed class NinaWatcher : IFocuserConsumer {
+public sealed class NinaWatcher : IFocuserConsumer, ICameraConsumer {
     const int PreviewWidth = 720;
 
     readonly Connection connection;
@@ -41,12 +43,15 @@ public sealed class NinaWatcher : IFocuserConsumer {
     readonly ITelescopeMediator telescope;
     readonly ISafetyMonitorMediator safety;
     readonly IFocuserMediator focuser;
+    readonly ICameraMediator camera;
     readonly IProfileService profiles;
     DispatcherTimer ticks;
     bool started;
     bool sequenceHooked;
     /// <summary>The root of the sequence under way, the simple sequencer's or the advanced one's; null outside one.</summary>
     ISequenceRootContainer running;
+    /// <summary>When the exposure last seen ends, in NINA's local time: the camera's state comes again and again during one.</summary>
+    DateTime exposureEnds;
 
     [ImportingConstructor]
     public NinaWatcher(
@@ -57,6 +62,7 @@ public sealed class NinaWatcher : IFocuserConsumer {
         ITelescopeMediator telescope,
         ISafetyMonitorMediator safety,
         IFocuserMediator focuser,
+        ICameraMediator camera,
         IProfileService profiles) {
         this.connection = connection;
         this.sequence = sequence;
@@ -65,6 +71,7 @@ public sealed class NinaWatcher : IFocuserConsumer {
         this.telescope = telescope;
         this.safety = safety;
         this.focuser = focuser;
+        this.camera = camera;
         this.profiles = profiles;
     }
 
@@ -92,6 +99,7 @@ public sealed class NinaWatcher : IFocuserConsumer {
         });
         Safely("hooking the safety monitor", () => safety.IsSafeChanged += OnSafeChanged);
         Safely("hooking the focuser", () => focuser.RegisterConsumer(this));
+        Safely("hooking the camera", () => camera.RegisterConsumer(this));
         HookSequence();
     }
 
@@ -225,6 +233,25 @@ public sealed class NinaWatcher : IFocuserConsumer {
     public void UpdateDeviceInfo(FocuserInfo deviceInfo) { }
 
     /// <summary>
+    /// ICameraConsumer: the camera's state, every couple of seconds and at once when an exposure starts. NINA has no
+    /// event for that, but the state then has a new end time. Only the sequence's light exposures count, so not
+    /// those of an autofocus run or a plate solve, when no Take Exposure is running.
+    /// </summary>
+    public void UpdateDeviceInfo(CameraInfo info) {
+        if (running == null || info is not { IsExposing: true } || info.ExposureEndTime == exposureEnds || info.ExposureEndTime <= DateTime.Now) {
+            return;
+        }
+        exposureEnds = info.ExposureEndTime;
+        Safely("exposure starting", () => {
+            CheckRunning();
+            var taking = Targets().SelectMany(Exposures).FirstOrDefault(e => e.Status == SequenceEntityStatus.RUNNING);
+            if (taking?.ImageType == CaptureSequence.ImageTypes.LIGHT) {
+                Tracker.ExposureStarted(taking.ExposureTime, new DateTimeOffset(exposureEnds));
+            }
+        });
+    }
+
+    /// <summary>
     /// The targets of the sequence under way, in order; when its root isn't known, the advanced sequence's, then
     /// the simple sequencer's.
     /// </summary>
@@ -272,6 +299,15 @@ public sealed class NinaWatcher : IFocuserConsumer {
         }
         return steps;
     }
+
+    /// <summary>Every Take Exposure in a target, whatever holds it.</summary>
+    static IEnumerable<TakeExposure> Exposures(ISequenceContainer container) =>
+        Walk(container).Select(item => item switch {
+            SmartExposure smart => smart.GetTakeExposure() as TakeExposure,
+            TakeManyExposures many => many.GetTakeExposure() as TakeExposure,
+            ISimpleExposure row => row.GetTakeExposure() as TakeExposure,
+            _ => item as TakeExposure,
+        }).Where(exposure => exposure != null);
 
     static IEnumerable<ISequenceItem> Walk(ISequenceContainer container) {
         foreach (var item in container.Items) {
@@ -356,5 +392,6 @@ public sealed class NinaWatcher : IFocuserConsumer {
         });
         Safely("unhooking the safety monitor", () => safety.IsSafeChanged -= OnSafeChanged);
         Safely("unhooking the focuser", () => focuser.RemoveConsumer(this));
+        Safely("unhooking the camera", () => camera.RemoveConsumer(this));
     }
 }

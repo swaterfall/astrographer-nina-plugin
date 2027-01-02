@@ -13,6 +13,10 @@ namespace Astrographer.Nina.Core;
 /// Guiding that stops is only "lost" once it has stayed stopped for <see cref="GuidingGrace"/>, and not
 /// while NINA itself has paused it for an autofocus run or a meridian flip, so the night's ordinary pauses
 /// don't wake anyone. <see cref="Tick"/> is to be called every few seconds for that.
+///
+/// A light exposure of <see cref="ShortestShown"/> or more is reported as it starts, for the phone to count
+/// down. The next exposure usually starts a moment before the last frame is saved, so it waits for that frame
+/// and goes inside its event: one event, so one update of the phone.
 /// </summary>
 public sealed class SessionTracker {
     public static readonly TimeSpan GuidingGrace = TimeSpan.FromSeconds(90);
@@ -24,6 +28,11 @@ public sealed class SessionTracker {
     public static readonly TimeSpan Heartbeat = TimeSpan.FromMinutes(5);
     /// <summary>How long a session started by a frame, not a sequence, waits for another frame before it ends.</summary>
     public static readonly TimeSpan LooseSessionGap = TimeSpan.FromMinutes(30);
+
+    /// <summary>Shorter exposures aren't reported: the phone is updated about once a minute, too seldom to follow them.</summary>
+    public static readonly TimeSpan ShortestShown = TimeSpan.FromSeconds(60);
+    /// <summary>How long an exposure that has started waits for the frame before it to be saved.</summary>
+    public static readonly TimeSpan FrameWait = TimeSpan.FromSeconds(8);
 
     readonly Action<NinaEvent> emit;
     readonly Func<DateTimeOffset> now;
@@ -47,6 +56,12 @@ public sealed class SessionTracker {
     /// <summary>The session was started by a frame, not by a sequence.</summary>
     bool loose;
     DateTimeOffset lastFrameAt;
+    /// <summary>The light exposure under way, if it is long enough to show.</summary>
+    Exposure? exposure;
+    /// <summary>It hasn't been sent yet: it is waiting, since then, for the frame before it.</summary>
+    DateTimeOffset? exposureHeldSince;
+    /// <summary>An exposure was reported whose frame hasn't been saved yet.</summary>
+    bool frameDue;
 
     public SessionTracker(Action<NinaEvent> emit, Func<DateTimeOffset>? now = null) {
         this.emit = emit;
@@ -114,7 +129,43 @@ public sealed class SessionTracker {
         guided = guidingReported = focusing = flipping = false;
         guidingStoppedAt = null;
         safe = null;
+        exposure = null;
+        exposureHeldSince = null;
+        frameDue = false;
     }
+
+    /// <summary>
+    /// A light exposure has started in the sequence, to end at `ends`. Sent at once, or with the frame before it
+    /// if that is still to be saved.
+    /// </summary>
+    public void ExposureStarted(double seconds, DateTimeOffset ends) {
+        lock (gate) {
+            if (session == null) {
+                return;
+            }
+            exposureHeldSince = null;
+            if (!(seconds >= ShortestShown.TotalSeconds)) {
+                exposure = null;
+                return;
+            }
+            exposure = new Exposure(seconds, ends);
+            if (frameDue) {
+                exposureHeldSince = now();
+            } else {
+                SendExposure();
+            }
+        }
+    }
+
+    void SendExposure() {
+        exposureHeldSince = null;
+        if (Exposing() is Exposure current) {
+            frameDue = true;
+            Emit("exposure_started", new EventData().Add("exposing", current.Seconds).Add("exposing_until", current.Ends));
+        }
+    }
+
+    Exposure? Exposing() => exposure is Exposure current && current.Ends > now() ? current : null;
 
     /// <summary>
     /// A frame saved. Returns its frame_saved event (for its preview), or null for anything but a light frame.
@@ -149,6 +200,10 @@ public sealed class SessionTracker {
             if (double.IsFinite(frame.ExposureSeconds) && frame.ExposureSeconds > 0) {
                 integration += frame.ExposureSeconds;
             }
+            // the exposure after this frame, if it has already started
+            var next = Exposing();
+            exposureHeldSince = null;
+            frameDue = next != null;
             return Emit("frame_saved", new EventData()
                 .Add("target", target)
                 .Add("filter", frame.Filter)
@@ -158,7 +213,9 @@ public sealed class SessionTracker {
                 .Add("hfr", frame.Hfr is > 0 ? frame.Hfr : null)
                 .Add("stars", frame.Stars is > 0 ? frame.Stars : null)
                 .Add("rms", frame.RmsArcsec is > 0 ? frame.RmsArcsec : null)
-                .Add("temperature", frame.Temperature, 1));
+                .Add("temperature", frame.Temperature, 1)
+                .Add("exposing", next?.Seconds)
+                .Add("exposing_until", next?.Ends));
         }
     }
 
@@ -258,6 +315,9 @@ public sealed class SessionTracker {
                 return;
             }
             CheckGuiding();
+            if (exposureHeldSince is DateTimeOffset held && now() - held >= FrameWait) {
+                SendExposure();
+            }
             if (now() - lastSent >= Heartbeat) {
                 Emit("heartbeat", new EventData());
             }
@@ -314,6 +374,9 @@ public sealed class SessionTracker {
         return e;
     }
 }
+
+/// <summary>A light exposure under way: how long it is, and when it ends.</summary>
+sealed record Exposure(double Seconds, DateTimeOffset Ends);
 
 sealed record PendingStart(string? Profile, List<string> Targets, DateTimeOffset? EstimatedEnd);
 

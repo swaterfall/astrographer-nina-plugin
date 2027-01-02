@@ -54,6 +54,60 @@ public class SessionTrackerTests {
     }
 
     [Fact]
+    public void An_exposure_is_sent_as_it_starts_and_the_next_one_inside_the_frame_before_it() {
+        Start(null, ["M31"], null);
+        var firstEnds = clock.AddSeconds(300);
+        tracker.ExposureStarted(300, firstEnds);
+        Assert.Equal(["session_started", "exposure_started"], Types());
+        Assert.Equal((300, firstEnds), ((double?)sent[1].Data["exposing"], DateTimeOffset.Parse((string)sent[1].Data["exposing_until"]!)));
+
+        // the next starts while the first is still being saved
+        clock = firstEnds.AddSeconds(3);
+        tracker.ExposureStarted(300, clock.AddSeconds(300));
+        Assert.Equal(2, sent.Count);
+        clock += TimeSpan.FromSeconds(4);
+        var saved = tracker.FrameSaved(Light("M31"))!;
+        Assert.Equal(["session_started", "exposure_started", "target_started", "frame_saved"], Types());
+        Assert.Equal(clock.AddSeconds(296), DateTimeOffset.Parse((string)saved.Data["exposing_until"]!));
+        clock += TimeSpan.FromSeconds(20);
+        tracker.Tick();
+        Assert.Equal(4, sent.Count);
+
+        // a frame saved before the next exposure (a dither between) says nothing of one
+        clock += TimeSpan.FromSeconds(280);
+        Assert.False(tracker.FrameSaved(Light("M31"))!.Data.ContainsKey("exposing_until"));
+        tracker.ExposureStarted(300, clock.AddSeconds(300));
+        Assert.Equal("exposure_started", Types().Last());
+    }
+
+    [Fact]
+    public void An_exposure_waits_only_so_long_for_the_frame_before_it_and_that_frame_still_carries_it() {
+        Start(null, ["M31"], null);
+        tracker.ExposureStarted(120, clock.AddSeconds(120));
+        clock += TimeSpan.FromSeconds(122);
+        var ends = clock.AddSeconds(120);
+        tracker.ExposureStarted(120, ends);
+        clock += SessionTracker.FrameWait;
+        tracker.Tick();
+        Assert.Equal(["session_started", "exposure_started", "exposure_started"], Types());
+
+        // saved late: the exposure still under way isn't wiped off the phone
+        clock += TimeSpan.FromSeconds(5);
+        Assert.Equal(ends, DateTimeOffset.Parse((string)tracker.FrameSaved(Light("M31"))!.Data["exposing_until"]!));
+    }
+
+    [Fact]
+    public void Short_exposures_and_any_outside_a_session_are_not_sent() {
+        tracker.ExposureStarted(300, clock.AddSeconds(300));
+        Assert.Empty(sent);
+        Start(null, ["M31"], null);
+        tracker.ExposureStarted(59, clock.AddSeconds(59));
+        tracker.ExposureStarted(double.NaN, clock.AddSeconds(59));
+        Assert.Equal(["session_started"], Types());
+        Assert.False(tracker.FrameSaved(Light("M31"))!.Data.ContainsKey("exposing"));
+    }
+
+    [Fact]
     public void Nothing_is_sent_outside_a_session_or_for_frames_that_are_not_lights() {
         tracker.SafetyChanged(false);
         tracker.AutofocusFinished(true, 10234, "L");

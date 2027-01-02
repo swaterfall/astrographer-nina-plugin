@@ -27,7 +27,7 @@ flats and darks.
 ### What it sends, and where
 
 Only to Astrographer's server (`https://astrographer.app`), over HTTPS, and only while linked: the profile and
-target names, the target's coordinates, each light frame's filter, exposure, HFR, star count, guiding RMS and
+target names, the target's coordinates, when each light exposure of 60 s or more starts and ends, each light frame's filter, exposure, HFR, star count, guiding RMS and
 sensor temperature, autofocus runs, meridian flips, guiding stopping and starting, the safety monitor's state,
 and errors that stop the sequence. With previews on, a small JPEG of each light frame. Nothing is sent for
 flats, darks or snapshots. The link's token is kept with Windows DPAPI, readable only by your Windows user,

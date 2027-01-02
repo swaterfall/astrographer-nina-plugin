@@ -9,6 +9,8 @@
 - Light frames saved outside a sequence no longer take a plan or an end time from one that has finished, or
   that is only loaded.
 - Releases are built by GitHub Actions from the version's tag, so the assemblies name the commit they came from.
+- Tells the Astrographer app when each of a sequence's light exposures of 60 s or more starts and when it ends,
+  so the phone can count it down. Needs an app version that shows it.
 
 ## 1.0.0.2
 
