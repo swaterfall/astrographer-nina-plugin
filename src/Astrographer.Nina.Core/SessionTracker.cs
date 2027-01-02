@@ -29,8 +29,8 @@ public sealed class SessionTracker {
     /// <summary>How long a session started by a frame, not a sequence, waits for another frame before it ends.</summary>
     public static readonly TimeSpan LooseSessionGap = TimeSpan.FromMinutes(30);
 
-    /// <summary>Shorter exposures aren't reported: the phone is updated about once a minute, too seldom to follow them.</summary>
-    public static readonly TimeSpan ShortestShown = TimeSpan.FromSeconds(60);
+    /// <summary>Shorter exposures aren't reported: the phone can't be updated often enough to follow them.</summary>
+    public static readonly TimeSpan ShortestShown = TimeSpan.FromSeconds(30);
     /// <summary>How long an exposure that has started waits for the frame before it to be saved.</summary>
     public static readonly TimeSpan FrameWait = TimeSpan.FromSeconds(8);
 

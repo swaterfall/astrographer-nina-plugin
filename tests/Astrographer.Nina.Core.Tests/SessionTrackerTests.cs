@@ -101,10 +101,12 @@ public class SessionTrackerTests {
         tracker.ExposureStarted(300, clock.AddSeconds(300));
         Assert.Empty(sent);
         Start(null, ["M31"], null);
-        tracker.ExposureStarted(59, clock.AddSeconds(59));
+        tracker.ExposureStarted(29, clock.AddSeconds(29));
         tracker.ExposureStarted(double.NaN, clock.AddSeconds(59));
         Assert.Equal(["session_started"], Types());
         Assert.False(tracker.FrameSaved(Light("M31"))!.Data.ContainsKey("exposing"));
+        tracker.ExposureStarted(30, clock.AddSeconds(30));
+        Assert.Equal("exposure_started", Types().Last());
     }
 
     [Fact]
